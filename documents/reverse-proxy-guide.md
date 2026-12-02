@@ -299,7 +299,7 @@ add a ufw rule, and add a FortiGate VIP.
 
 ```nginx
 server {
-    listen 127.0.0.1:10443 ssl proxy_protocol default_server;
+    listen 127.0.0.1:10443 ssl proxy_protocol http2 default_server;
     server_name _;
     ssl_certificate     /etc/letsencrypt/live/compass.samiksha.ai/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/compass.samiksha.ai/privkey.pem;
@@ -318,7 +318,7 @@ Two server blocks:
 | Block | Listens | Purpose |
 |---|---|---|
 | plain HTTP | `:9112` (all interfaces) | internal access to Compass |
-| HTTPS | `127.0.0.1:10443 ssl proxy_protocol`, `server_name compass.samiksha.ai` | public site behind the 443 router |
+| HTTPS | `127.0.0.1:10443 ssl proxy_protocol http2`, `server_name compass.samiksha.ai` | public site behind the 443 router |
 
 Both `proxy_pass http://127.0.0.1:3000` and set `Host`, `X-Real-IP`,
 `X-Forwarded-For`, `X-Forwarded-Proto`. The HTTPS block also uses
@@ -483,7 +483,7 @@ port.
 1. Point the DNS name at `103.174.244.121`.
 2. Add the hostname to the certificate (certbot, webroot `/var/www/letsencrypt`).
 3. Create `conf.d/<site>.conf` with a server block on
-   `listen 127.0.0.1:10443 ssl proxy_protocol;` and the new `server_name`
+   `listen 127.0.0.1:10443 ssl proxy_protocol http2;` and the new `server_name`
    (copy `inventory.conf`).
 4. Add `<hostname> web;` to the map in `stream.d/tls-443.conf`. Strictly
    optional, because `default` already sends to `web`, but it documents
