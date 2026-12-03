@@ -1,9 +1,9 @@
 # Reverse Proxy Guide (nginx-reverseproxy, 192.168.0.105)
 
-How the reverse proxy in front of MCX, Compass and Inventory works, what each
+How the reverse proxy in front of MCX, Compass, Inventory, MDM and TerraQ C2 works, what each
 config file does, and how to operate it.
 
-Last updated: 2026-11-03. Config backup: [../configs/](../configs/)
+Last updated: 2026-12-03. Config backup: [../configs/](../configs/)
 
 ---
 
@@ -23,9 +23,11 @@ All traffic from the internet reaches the internal services through two hops:
       ┌──────────────────────── 192.168.0.105 ────────────────────────┐
       │  nginx-reverseproxy                                           │
       │                                                               │
-      │  stream :443 ── reads TLS SNI ─┬─ compass / inventory ─► :10443 (HTTPS, decrypts)
+      │  stream :443 ── reads TLS SNI ─┬─ any hostname ─► :10443 (HTTPS, decrypts)
       │   (no decryption)              │                          ├─ compass.samiksha.ai   ─► 127.0.0.1:3000
       │                                │                          ├─ inventory.samiksha.ai ─► 192.168.0.13:80
+      │                                │                          ├─ mdm.samiksha.ai       ─► https://192.168.0.99
+      │                                │                          ├─ c2.terraq.samiksha.ai ─► 192.168.0.99:8000
       │                                │                          └─ anything else ─► stock nginx page
       │                                └─ no SNI / bare IP ──► :10444 ─► 192.168.8.10:443 (MCX, TLS untouched)
       │                                                               │
@@ -49,13 +51,15 @@ All traffic from the internet reaches the internal services through two hops:
 | MCX server (SFTP) | `192.168.8.10:22` | `103.174.244.121:22` (FortiGate direct, not via proxy) |
 | Compass | `127.0.0.1:3000` (the separate `compass-nginx` instance) | `https://compass.samiksha.ai`, or `:9112` internally |
 | Inventory | `192.168.0.13:80` | `https://inventory.samiksha.ai`, or `:9113` internally |
+| TSPL MDM | `https://192.168.0.99` (re-encrypted, no SNI) | `https://mdm.samiksha.ai` |
+| TerraQ C2 | `http://192.168.0.99:8000` | `https://c2.terraq.samiksha.ai` |
 
 ### Other nginx instances on this host (not part of this proxy)
 
 | Service | Config | Role |
 |---|---|---|
 | `compass-nginx` | `/opt/compass/system/nginx/nginx.conf` | Compass frontend + API on `:3000` (a backend of this proxy) |
-| `trinetra-nginx` | `/opt/trinetra/local-node/system/nginx/nginx.conf` | Trinetra; also serves port 80 and the Let's Encrypt webroot `/var/www/letsencrypt` |
+| `trinetra-nginx` | `/opt/trinetra/local-node/system/nginx/nginx.conf` | Trinetra; also serves port 80 and the Let's Encrypt webroot `/var/www/letsencrypt` for the names in `PUBLIC_HTTPS_DOMAINS` (see 3.9) |
 
 All three run the same `/usr/sbin/nginx` binary with different `-c` config
 files. Use the matching service name, and always pass
@@ -78,6 +82,8 @@ plain text at the start of the TLS handshake.
 |---|---|---|
 | `https://compass.samiksha.ai` | `compass.samiksha.ai` | `web` → `127.0.0.1:10443` |
 | `https://inventory.samiksha.ai` | `inventory.samiksha.ai` | `web` → `127.0.0.1:10443` |
+| `https://mdm.samiksha.ai` | `mdm.samiksha.ai` | `web` → `127.0.0.1:10443` |
+| `https://c2.terraq.samiksha.ai` | `c2.terraq.samiksha.ai` | `web` → `127.0.0.1:10443` |
 | `https://103.174.244.121` (MCX clients) | none, or an IP | `mcx` → `127.0.0.1:10444` → `192.168.8.10:443` |
 | any other hostname | that name | `web` → stock nginx page (catch-all) |
 
@@ -170,7 +176,9 @@ All files are in `/etc/nginx-reverseproxy/`. A copy of each is in
 ├── conf.d/                    included inside http{}   (HTTP / decrypted HTTPS)
 │   ├── 00-default.conf        catch-all HTTPS site for unknown hostnames
 │   ├── compass.conf           Compass on :9112 and compass.samiksha.ai
-│   └── inventory.conf         Inventory on :9113 and inventory.samiksha.ai
+│   ├── inventory.conf         Inventory on :9113 and inventory.samiksha.ai
+│   ├── mdm.conf               mdm.samiksha.ai -> https://192.168.0.99
+│   └── c2-terraq.conf         c2.terraq.samiksha.ai -> http://192.168.0.99:8000
 └── stream.d/                  included inside stream{} (raw TCP/UDP, no decryption)
     ├── tls-443.conf           443 SNI router + MCX TLS passthrough
     ├── mcx-media-udp.conf     MCX UDP media 61000-61500 -> MCX 50000-50500
@@ -228,6 +236,8 @@ stream {
 map $ssl_preread_server_name $tls_backend {
     compass.samiksha.ai      web;
     inventory.samiksha.ai    web;
+    mdm.samiksha.ai          web;
+    c2.terraq.samiksha.ai    web;
     ""                       mcx;     # no SNI (client connected by IP)
     ~^[0-9.]+$               mcx;     # SNI is an IPv4 address
     default                  web;     # unknown hostnames -> catch-all page
@@ -331,6 +341,15 @@ Same structure as Compass: `:9113` plain HTTP and
 `inventory.samiksha.ai` on `:10443`, both forwarding to
 `http://192.168.0.13:80`.
 
+### 3.7a `conf.d/mdm.conf` and `conf.d/c2-terraq.conf`
+
+Both are HTTPS-only (no plain-HTTP port) and run on the same backend host, `192.168.0.99`.
+
+| File | `server_name` | Backend | Notes |
+|---|---|---|---|
+| `mdm.conf` | `mdm.samiksha.ai` | `https://192.168.0.99` | Re-encrypts to the backend with no SNI and `Host: 192.168.0.99`, because the backend only serves its IP. Rewrites redirects to its own IP, hides `Alt-Svc`, `client_max_body_size 500m` |
+| `c2-terraq.conf` | `c2.terraq.samiksha.ai` | `http://192.168.0.99:8000` | Plain HTTP to the backend, `Host` passed through, WebSocket headers, 1 h read/send timeouts |
+
 ### 3.8 systemd unit: `/etc/systemd/system/nginx-reverseproxy.service`
 
 ```ini
@@ -351,11 +370,19 @@ the UDP media listener needs. nginx would fail to start without this.
 
 ### 3.9 TLS certificate
 
-- One Let's Encrypt ECDSA certificate covers `compass.samiksha.ai` and
-  `inventory.samiksha.ai`: `/etc/letsencrypt/live/compass.samiksha.ai/`.
+- One Let's Encrypt ECDSA certificate covers `compass.samiksha.ai`,
+  `inventory.samiksha.ai`, `mdm.samiksha.ai` and `c2.terraq.samiksha.ai`:
+  `/etc/letsencrypt/live/compass.samiksha.ai/`.
 - Renewal: certbot `webroot` method, using `/var/www/letsencrypt`. The HTTP
   challenge on port 80 is answered by **trinetra-nginx**, not by this proxy.
-- Current expiry: 2027-01-07. Certbot renews 30 days before expiry.
+  Its port-80 ACME server block only answers for the names listed in
+  `server_name`, generated from `PUBLIC_HTTPS_DOMAINS` in
+  `/opt/trinetra/local-node/.env`. Every name on the certificate must be in
+  both places, or validation gets a 301 and fails.
+- Current expiry: 2027-03-03. `certbot.timer` renews 30 days before expiry.
+- After a renewal, the deploy hook
+  `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx-reverseproxy.sh` reloads
+  this proxy so it serves the new certificate.
 - The MCX server uses its own certificate (its TLS passes through untouched).
 
 ### 3.10 Firewall (ufw) rules that matter for the proxy
@@ -480,15 +507,76 @@ port.
 
 ### Add a new HTTPS site
 
-1. Point the DNS name at `103.174.244.121`.
-2. Add the hostname to the certificate (certbot, webroot `/var/www/letsencrypt`).
-3. Create `conf.d/<site>.conf` with a server block on
-   `listen 127.0.0.1:10443 ssl proxy_protocol http2;` and the new `server_name`
-   (copy `inventory.conf`).
-4. Add `<hostname> web;` to the map in `stream.d/tls-443.conf`. Strictly
-   optional, because `default` already sends to `web`, but it documents
-   intent.
-5. Test, reload, back up.
+Worked example: `c2.terraq.samiksha.ai` → `http://192.168.0.99:8000` (2026-12-03).
+
+1. **DNS.** Point the name at `103.174.244.121`, then check it:
+   ```bash
+   dig +short c2.terraq.samiksha.ai A @1.1.1.1          # expect 103.174.244.121
+   curl -sI http://192.168.0.99:8000/ | head -1           # backend reachable from the proxy
+   ```
+2. **Let port 80 answer the ACME challenge** (trinetra-nginx, see 3.9). Add the
+   name to both the generator setting and the live config, then reload:
+   ```bash
+   cd /opt/trinetra/local-node
+   sudo cp -a .env .env.bak-$(date +%Y%m%d-%H%M%S)
+   sudo cp -a system/nginx/nginx.conf system/nginx/nginx.conf.bak-$(date +%Y%m%d-%H%M%S)
+   sudo nano .env                     # append ,c2.terraq.samiksha.ai to PUBLIC_HTTPS_DOMAINS=
+   sudo nano system/nginx/nginx.conf  # append c2.terraq.samiksha.ai to the "listen 80;" ACME server_name
+   sudo nginx -t -c /opt/trinetra/local-node/system/nginx/nginx.conf
+   sudo systemctl reload trinetra-nginx
+   # verify (expect "ok"):
+   echo ok | sudo tee /var/www/letsencrypt/.well-known/acme-challenge/probe
+   curl -s --resolve c2.terraq.samiksha.ai:80:192.168.0.105 http://c2.terraq.samiksha.ai/.well-known/acme-challenge/probe
+   sudo rm /var/www/letsencrypt/.well-known/acme-challenge/probe
+   ```
+3. **Add the name to the certificate.** List *every* existing name plus the
+   new one (anything left out is dropped from the certificate). Dry run first:
+   ```bash
+   sudo certbot certonly --webroot -w /var/www/letsencrypt \
+     --cert-name compass.samiksha.ai --key-type ecdsa \
+     -d compass.samiksha.ai -d inventory.samiksha.ai -d mdm.samiksha.ai \
+     -d c2.terraq.samiksha.ai --dry-run
+   # same command without --dry-run, then check:
+   sudo openssl x509 -in /etc/letsencrypt/live/compass.samiksha.ai/fullchain.pem -noout -enddate -ext subjectAltName
+   ```
+4. **Create the site** `conf.d/<site>.conf` (copy `c2-terraq.conf` for a
+   plain-HTTP backend):
+   ```bash
+   sudo nano /etc/nginx-reverseproxy/conf.d/c2-terraq.conf
+   ```
+   ```nginx
+   server {
+       listen 127.0.0.1:10443 ssl proxy_protocol http2;
+       server_name c2.terraq.samiksha.ai;
+       ssl_certificate     /etc/letsencrypt/live/compass.samiksha.ai/fullchain.pem;
+       ssl_certificate_key /etc/letsencrypt/live/compass.samiksha.ai/privkey.pem;
+       location / {
+           proxy_pass http://192.168.0.99:8000;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto https;
+           proxy_set_header Upgrade $http_upgrade;
+           proxy_set_header Connection "upgrade";
+           proxy_read_timeout 3600s;
+           proxy_send_timeout 3600s;
+       }
+   }
+   ```
+5. **Add `<hostname> web;` to the map** in `stream.d/tls-443.conf`. Strictly
+   optional, because `default` already sends to `web`, but it documents intent.
+   ```bash
+   sudo nano /etc/nginx-reverseproxy/stream.d/tls-443.conf   # add: c2.terraq.samiksha.ai    web;
+   ```
+6. **Test, reload, verify, back up:**
+   ```bash
+   sudo nginx -t -c /etc/nginx-reverseproxy/nginx.conf
+   sudo systemctl reload nginx-reverseproxy
+   curl -s -o /dev/null -w '%{http_code} ssl_verify=%{ssl_verify_result}\n' \
+     --resolve c2.terraq.samiksha.ai:443:192.168.0.105 https://c2.terraq.samiksha.ai/   # expect 200 ssl_verify=0
+   cd ~/reverse-proxy/configs && ./backup.sh
+   ```
 
 ---
 
@@ -501,23 +589,21 @@ something differs. Restore steps are in `../configs/README.md`.
 
 TLS private keys are intentionally not in the backup.
 
+Not captured by `backup.sh` (back these up separately, or recreate them
+from this guide):
+- the certbot deploy hook `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx-reverseproxy.sh` (3.9);
+- the trinetra-nginx ACME `server_name` and `PUBLIC_HTTPS_DOMAINS` in
+  `/opt/trinetra/local-node/` (timestamped `.bak-*` copies sit next to them).
+
 ---
 
 ## 6. Known gaps / recommendations
 
-1. **No reload after certificate renewal.** Certbot renews the certificate
-   files, but nothing reloads this nginx, so it keeps serving the old
-   certificate from memory until the next reload. Add a deploy hook before the
-   next renewal (around 2026-12-08):
-   ```bash
-   printf '#!/bin/sh\nsystemctl reload nginx-reverseproxy\n' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-nginx-reverseproxy.sh
-   sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx-reverseproxy.sh
-   ```
-2. **No log rotation.** `/var/log/nginx-reverseproxy/` isn't in
+1. **No log rotation.** `/var/log/nginx-reverseproxy/` isn't in
    `/etc/logrotate.d/`; `access.log` is already ~37 MB and growing. Add a
    logrotate entry whose `postrotate` runs
    `kill -USR1 $(cat /run/nginx-reverseproxy.pid)`.
-3. **MCX sees the proxy IP, not the client IP**, for 443, 4434, 7755 and media (not SFTP),
+2. **MCX sees the proxy IP, not the client IP**, for 443, 4434, 7755 and media (not SFTP),
    because MCX doesn't accept PROXY protocol. If MCX needs real client IPs, it
    would have to support PROXY protocol, or the proxy hop would have to be
    replaced by FortiGate DNAT directly to 192.168.8.10.
@@ -532,3 +618,5 @@ TLS private keys are intentionally not in the backup.
 | 2026-10-30 | 443 SNI router added (`tls-443.conf`), PROXY protocol + real IP, catch-all site; Trinetra `:9111` site removed (`trinetra.conf.removed-20261030-154739`) |
 | 2026-11-03 | MCX UDP media 61000–61500 added (`mcx-media-udp.conf`), systemd `LimitNOFILE=65536`, ufw rule for 61000–61500/udp |
 | 2026-11-03 | MCX port list from the MCX team: media now goes to MCX on 50000–50500 (public 50000–50500 → proxy 61000–61500 → MCX 50000–50500 via `map`; old file at `mcx-media-udp.conf.bak-20261103-105446`). Added `mcx-tcp.conf` for TCP 4434/7755 and a ufw rule for them. SFTP 22 goes FortiGate → MCX directly |
+| 2026-12-02 | `mdm.samiksha.ai` → `https://192.168.0.99` added (`mdm.conf`), name added to certificate |
+| 2026-12-03 | `c2.terraq.samiksha.ai` → `http://192.168.0.99:8000` added (`c2-terraq.conf`, SNI map entry); name added to certificate and to trinetra-nginx ACME `server_name` / `PUBLIC_HTTPS_DOMAINS`; certbot deploy hook added to reload the proxy after renewal |
