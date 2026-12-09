@@ -507,6 +507,9 @@ port.
 
 ### Add a new HTTPS site
 
+For a copy-paste version of these steps with a troubleshooting table, see
+[add-new-domain.md](add-new-domain.md).
+
 Worked example: `c2.terraq.samiksha.ai` → `http://192.168.0.99:8000` (2026-12-03).
 
 1. **DNS.** Point the name at `103.174.244.121`, then check it:
