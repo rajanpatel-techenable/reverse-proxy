@@ -1,9 +1,11 @@
 # Reverse Proxy Guide (nginx-reverseproxy, 192.168.0.105)
 
-How the reverse proxy in front of MCX, Compass, Inventory, MDM and TerraQ C2 works, what each
-config file does, and how to operate it.
+How the reverse proxy in front of MCX, Compass, Inventory, MDM, TerraQ C2, AI-Rig and Saarthi
+works, what each config file does, and how to operate it.
 
-Last updated: 2026-12-03. Config backup: [../configs/](../configs/)
+To publish a new local service on its own domain, follow [add-new-domain.md](add-new-domain.md).
+
+Last updated: 2026-12-09. Config backup: [../configs/](../configs/)
 
 ---
 
@@ -23,12 +25,14 @@ All traffic from the internet reaches the internal services through two hops:
       ┌──────────────────────── 192.168.0.105 ────────────────────────┐
       │  nginx-reverseproxy                                           │
       │                                                               │
-      │  stream :443 ── reads TLS SNI ─┬─ any hostname ─► :10443 (HTTPS, decrypts)
+      │  stream :443 ── reads TLS SNI ─┬─ other hostnames ─► :10443 (HTTPS, decrypts)
       │   (no decryption)              │                          ├─ compass.samiksha.ai   ─► 127.0.0.1:3000
       │                                │                          ├─ inventory.samiksha.ai ─► 192.168.0.13:80
       │                                │                          ├─ mdm.samiksha.ai       ─► https://192.168.0.99
       │                                │                          ├─ c2.terraq.samiksha.ai ─► 192.168.0.99:8000
+      │                                │                          ├─ ai-rig.samiksha.ai    ─► 192.168.0.164:8765
       │                                │                          └─ anything else ─► stock nginx page
+      │                                ├─ admin/tw.saarthi.samiksha.ai ─► :10445 ─► 192.168.0.117:443 (TLS untouched)
       │                                └─ no SNI / bare IP ──► :10444 ─► 192.168.8.10:443 (MCX, TLS untouched)
       │                                                               │
       │  stream tcp :4434, :7755 ────────────────────────────► 192.168.8.10 same port (MCX)
@@ -39,6 +43,9 @@ All traffic from the internet reaches the internal services through two hops:
       └───────────────────────────────────────────────────────────────┘
 
    TCP 22 (SFTP): FortiGate DNATs straight to 192.168.8.10:22, bypassing this host.
+   TCP 80: answered by trinetra-nginx on this host, not by this proxy (see 3.7b and 3.9):
+           proxy domains → Let's Encrypt challenge + redirect to https;
+           admin/tw.saarthi.samiksha.ai → 192.168.0.117:80.
 ```
 
 ### Backends
@@ -53,6 +60,8 @@ All traffic from the internet reaches the internal services through two hops:
 | Inventory | `192.168.0.13:80` | `https://inventory.samiksha.ai`, or `:9113` internally |
 | TSPL MDM | `https://192.168.0.99` (re-encrypted, no SNI) | `https://mdm.samiksha.ai` |
 | TerraQ C2 | `http://192.168.0.99:8000` | `https://c2.terraq.samiksha.ai` |
+| AI-Rig | `http://192.168.0.164:8765` | `https://ai-rig.samiksha.ai` |
+| Saarthi (admin, tw) | `192.168.0.117:443` (TLS passthrough, own certificates) and `192.168.0.117:80` | `https://admin.saarthi.samiksha.ai`, `https://tw.saarthi.samiksha.ai`, and `http://` on port 80 |
 
 ### Other nginx instances on this host (not part of this proxy)
 
@@ -84,6 +93,8 @@ plain text at the start of the TLS handshake.
 | `https://inventory.samiksha.ai` | `inventory.samiksha.ai` | `web` → `127.0.0.1:10443` |
 | `https://mdm.samiksha.ai` | `mdm.samiksha.ai` | `web` → `127.0.0.1:10443` |
 | `https://c2.terraq.samiksha.ai` | `c2.terraq.samiksha.ai` | `web` → `127.0.0.1:10443` |
+| `https://ai-rig.samiksha.ai` | `ai-rig.samiksha.ai` | `web` → `127.0.0.1:10443` |
+| `https://admin.saarthi.samiksha.ai`, `https://tw.saarthi.samiksha.ai` | that name | `saarthi` → `127.0.0.1:10445` → `192.168.0.117:443` |
 | `https://103.174.244.121` (MCX clients) | none, or an IP | `mcx` → `127.0.0.1:10444` → `192.168.8.10:443` |
 | any other hostname | that name | `web` → stock nginx page (catch-all) |
 
@@ -94,6 +105,11 @@ plain text at the start of the TLS handshake.
    Let's Encrypt certificate, and picks the site by `server_name`.
 3. It forwards plain HTTP to the backend with `X-Real-IP`, `X-Forwarded-For`
    and `X-Forwarded-Proto: https`. WebSocket upgrades are passed through.
+
+**Saarthi path** (`admin.saarthi.samiksha.ai`, `tw.saarthi.samiksha.ai`): the same as the
+MCX path below, but on `127.0.0.1:10445` → `192.168.0.117:443`. 192.168.0.117 serves its
+own certificates for both names, and this proxy never decrypts. These names must **not**
+be added to this proxy's certificate or to `PUBLIC_HTTPS_DOMAINS`.
 
 **MCX path:**
 1. The stream server sends the connection to `127.0.0.1:10444`, also with a
@@ -178,11 +194,15 @@ All files are in `/etc/nginx-reverseproxy/`. A copy of each is in
 │   ├── compass.conf           Compass on :9112 and compass.samiksha.ai
 │   ├── inventory.conf         Inventory on :9113 and inventory.samiksha.ai
 │   ├── mdm.conf               mdm.samiksha.ai -> https://192.168.0.99
-│   └── c2-terraq.conf         c2.terraq.samiksha.ai -> http://192.168.0.99:8000
-└── stream.d/                  included inside stream{} (raw TCP/UDP, no decryption)
-    ├── tls-443.conf           443 SNI router + MCX TLS passthrough
-    ├── mcx-media-udp.conf     MCX UDP media 61000-61500 -> MCX 50000-50500
-    └── mcx-tcp.conf           MCX TCP 4434 and 7755 passthrough
+│   ├── c2-terraq.conf         c2.terraq.samiksha.ai -> http://192.168.0.99:8000
+│   └── ai-rig.conf            ai-rig.samiksha.ai -> http://192.168.0.164:8765
+├── stream.d/                  included inside stream{} (raw TCP/UDP, no decryption)
+│   ├── tls-443.conf           443 SNI router + MCX TLS passthrough
+│   ├── saarthi-passthrough.conf  admin/tw.saarthi TLS passthrough -> 192.168.0.117:443
+│   ├── mcx-media-udp.conf     MCX UDP media 61000-61500 -> MCX 50000-50500
+│   └── mcx-tcp.conf           MCX TCP 4434 and 7755 passthrough
+└── port80.d/                  NOT loaded by this proxy: included by trinetra-nginx (port 80)
+    └── saarthi.conf           http://admin/tw.saarthi.samiksha.ai -> 192.168.0.117:80
 ```
 
 Only files ending in `.conf` are loaded. Files named `*.bak` or
@@ -238,6 +258,9 @@ map $ssl_preread_server_name $tls_backend {
     inventory.samiksha.ai    web;
     mdm.samiksha.ai          web;
     c2.terraq.samiksha.ai    web;
+    ai-rig.samiksha.ai       web;
+    admin.saarthi.samiksha.ai    saarthi;   # TLS passthrough, see 3.7b
+    tw.saarthi.samiksha.ai       saarthi;
     ""                       mcx;     # no SNI (client connected by IP)
     ~^[0-9.]+$               mcx;     # SNI is an IPv4 address
     default                  web;     # unknown hostnames -> catch-all page
@@ -349,6 +372,43 @@ Both are HTTPS-only (no plain-HTTP port) and run on the same backend host, `192.
 |---|---|---|---|
 | `mdm.conf` | `mdm.samiksha.ai` | `https://192.168.0.99` | Re-encrypts to the backend with no SNI and `Host: 192.168.0.99`, because the backend only serves its IP. Rewrites redirects to its own IP, hides `Alt-Svc`, `client_max_body_size 500m` |
 | `c2-terraq.conf` | `c2.terraq.samiksha.ai` | `http://192.168.0.99:8000` | Plain HTTP to the backend, `Host` passed through, WebSocket headers, 1 h read/send timeouts |
+| `ai-rig.conf` | `ai-rig.samiksha.ai` | `http://192.168.0.164:8765` | Same as `c2-terraq.conf` (uvicorn backend), `client_max_body_size 100m` |
+
+### 3.7b Saarthi: TLS passthrough on 443 and plain forwarding on 80
+
+`admin.saarthi.samiksha.ai` and `tw.saarthi.samiksha.ai` go to `192.168.0.117`, which
+handles HTTPS itself. Nothing is decrypted here.
+
+**Port 443:** `stream.d/saarthi-passthrough.conf`
+```nginx
+upstream saarthi { server 127.0.0.1:10445; }
+server {
+    listen 127.0.0.1:10445 proxy_protocol;   # accept and strip the router's PROXY header
+    proxy_pass 192.168.0.117:443;            # .117 gets plain TLS
+    access_log off;
+}
+```
+The two map lines in `tls-443.conf` (3.2) send both names to `saarthi`. The extra hop
+exists because the 443 router adds a PROXY protocol header to every connection, and
+192.168.0.117 doesn't expect one (same reason as MCX on `:10444`). 192.168.0.117 sees
+every connection as coming from `192.168.0.105`.
+
+**Port 80:** `port80.d/saarthi.conf`, a `server { listen 80; server_name admin.saarthi...
+tw.saarthi...; }` block that proxies to `http://192.168.0.117`. Port 80 belongs to
+trinetra-nginx, so the file is loaded by **trinetra-nginx**, through this line just above
+the last `}` of `/opt/trinetra/local-node/system/nginx/nginx.conf`:
+```nginx
+    include /etc/nginx-reverseproxy/port80.d/*.conf;
+```
+This also lets 192.168.0.117 get its own Let's Encrypt certificates (HTTP-01 challenge).
+
+> **A Trinetra redeploy regenerates that nginx.conf and drops the `include` line.** The
+> file in `port80.d/` stays. To restore:
+> ```bash
+> TRN=/opt/trinetra/local-node/system/nginx/nginx.conf
+> sudo grep -q port80.d $TRN || sudo sed -i '$i\    include /etc/nginx-reverseproxy/port80.d/*.conf;' $TRN
+> sudo nginx -t -c $TRN && sudo systemctl reload trinetra-nginx
+> ```
 
 ### 3.8 systemd unit: `/etc/systemd/system/nginx-reverseproxy.service`
 
@@ -368,18 +428,44 @@ LimitNOFILE=65536
 The default soft limit of 1024 open files is far below the ~16,000 sockets
 the UDP media listener needs. nginx would fail to start without this.
 
+Override `/etc/systemd/system/nginx-reverseproxy.service.d/wait-for-ip.conf`:
+```ini
+[Unit]
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+RestartSec=5s
+```
+nginx binds `192.168.0.105` directly, so it can't start until DHCP has assigned
+that address. This waits for `network-online.target`. That alone isn't enough,
+because `nm-online` can finish before the DHCP lease arrives, so if the bind still
+fails, systemd retries every 5 s and never gives up (the default was 5 tries in
+1 s, then stop).
+
 ### 3.9 TLS certificate
 
 - One Let's Encrypt ECDSA certificate covers `compass.samiksha.ai`,
-  `inventory.samiksha.ai`, `mdm.samiksha.ai` and `c2.terraq.samiksha.ai`:
-  `/etc/letsencrypt/live/compass.samiksha.ai/`.
+  `inventory.samiksha.ai`, `mdm.samiksha.ai`, `c2.terraq.samiksha.ai` and
+  `ai-rig.samiksha.ai`: `/etc/letsencrypt/live/compass.samiksha.ai/`.
+  The Saarthi names are **not** on it (192.168.0.117 has its own, see 3.7b).
 - Renewal: certbot `webroot` method, using `/var/www/letsencrypt`. The HTTP
   challenge on port 80 is answered by **trinetra-nginx**, not by this proxy.
   Its port-80 ACME server block only answers for the names listed in
   `server_name`, generated from `PUBLIC_HTTPS_DOMAINS` in
   `/opt/trinetra/local-node/.env`. Every name on the certificate must be in
   both places, or validation gets a 301 and fails.
-- Current expiry: 2027-03-03. `certbot.timer` renews 30 days before expiry.
+- **Check this after every Trinetra redeploy.** The redeploy on 2026-12-09 left
+  `PUBLIC_HTTPS_DOMAINS` empty and removed the port-80 ACME block, so port 80
+  answered certbot with a 301 to `:8443`. Quick test (expect `ok`):
+  ```bash
+  echo ok | sudo tee /var/www/letsencrypt/.well-known/acme-challenge/probe >/dev/null
+  curl -s --resolve compass.samiksha.ai:80:192.168.0.105 http://compass.samiksha.ai/.well-known/acme-challenge/probe
+  sudo rm /var/www/letsencrypt/.well-known/acme-challenge/probe
+  ```
+  To repair, follow Step 2 of [add-new-domain.md](add-new-domain.md).
+- Current expiry: 2027-03-09. `certbot.timer` renews 30 days before expiry.
 - After a renewal, the deploy hook
   `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx-reverseproxy.sh` reloads
   this proxy so it serves the new certificate.
@@ -596,7 +682,9 @@ Not captured by `backup.sh` (back these up separately, or recreate them
 from this guide):
 - the certbot deploy hook `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx-reverseproxy.sh` (3.9);
 - the trinetra-nginx ACME `server_name` and `PUBLIC_HTTPS_DOMAINS` in
-  `/opt/trinetra/local-node/` (timestamped `.bak-*` copies sit next to them).
+  `/opt/trinetra/local-node/` (timestamped `.bak-*` copies sit next to them);
+- the `include /etc/nginx-reverseproxy/port80.d/*.conf;` line in trinetra-nginx's
+  `nginx.conf` (3.7b). The `port80.d/` files themselves are backed up.
 
 ---
 
@@ -609,7 +697,18 @@ from this guide):
 2. **MCX sees the proxy IP, not the client IP**, for 443, 4434, 7755 and media (not SFTP),
    because MCX doesn't accept PROXY protocol. If MCX needs real client IPs, it
    would have to support PROXY protocol, or the proxy hop would have to be
-   replaced by FortiGate DNAT directly to 192.168.8.10.
+   replaced by FortiGate DNAT directly to 192.168.8.10. The same applies to
+   Saarthi (192.168.0.117) on 443 and 80.
+3. **Boot race (fixed 2026-12-09).** The proxy listens on `192.168.0.105`, which
+   comes from DHCP. On 2026-12-09 the address arrived 37 s after nginx tried,
+   systemd gave up after 5 retries in 1 s, and every domain was down until a
+   manual start. The drop-in `nginx-reverseproxy.service.d/wait-for-ip.conf` (see 3.8)
+   now makes it wait for the network and retry every 5 s without limit. If it ever
+   shows `failed` anyway:
+   `sudo systemctl reset-failed nginx-reverseproxy && sudo systemctl start nginx-reverseproxy`.
+   Keep 192.168.0.105 reserved on the DHCP server, because the FortiGate forwards to it.
+4. **Trinetra redeploys undo two things this proxy relies on:** the port-80 ACME block
+   (3.9) and the `port80.d` include line (3.7b). Check both after every redeploy.
 
 ---
 
@@ -623,3 +722,7 @@ from this guide):
 | 2026-11-03 | MCX port list from the MCX team: media now goes to MCX on 50000–50500 (public 50000–50500 → proxy 61000–61500 → MCX 50000–50500 via `map`; old file at `mcx-media-udp.conf.bak-20261103-105446`). Added `mcx-tcp.conf` for TCP 4434/7755 and a ufw rule for them. SFTP 22 goes FortiGate → MCX directly |
 | 2026-12-02 | `mdm.samiksha.ai` → `https://192.168.0.99` added (`mdm.conf`), name added to certificate |
 | 2026-12-03 | `c2.terraq.samiksha.ai` → `http://192.168.0.99:8000` added (`c2-terraq.conf`, SNI map entry); name added to certificate and to trinetra-nginx ACME `server_name` / `PUBLIC_HTTPS_DOMAINS`; certbot deploy hook added to reload the proxy after renewal |
+| 2026-12-09 | Host reboot: proxy failed at boot (IP not yet assigned by DHCP), started manually (see 6.3). Trinetra redeploy had emptied `PUBLIC_HTTPS_DOMAINS` and removed the port-80 ACME block; restored with all names |
+| 2026-12-09 | `ai-rig.samiksha.ai` → `http://192.168.0.164:8765` added (`ai-rig.conf`, SNI map entry, certificate, port-80 ACME list). New guide [add-new-domain.md](add-new-domain.md) |
+| 2026-12-09 | `admin.saarthi.samiksha.ai` and `tw.saarthi.samiksha.ai` → `192.168.0.117`: 443 TLS passthrough via `:10445` (`stream.d/saarthi-passthrough.conf`, 2 SNI map entries), port 80 via `port80.d/saarthi.conf` included by trinetra-nginx. Backups: `tls-443.conf.bak-20261209-191927`, trinetra `nginx.conf.bak-20261209-191927` |
+| 2026-12-09 | Boot race fixed: systemd drop-in `wait-for-ip.conf` (wait for `network-online.target`, retry every 5 s without limit) |

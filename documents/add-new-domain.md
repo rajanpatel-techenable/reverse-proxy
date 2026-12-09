@@ -366,6 +366,114 @@ Done.
 
 ---
 
+## Variant: pass-through (the service has its own certificate)
+
+Use this **instead of Steps 2–5** when the service handles HTTPS itself, with its own
+certificates for the domain, and should get the connection unchanged on both 443 and 80.
+Example: `admin.saarthi.samiksha.ai` and `tw.saarthi.samiksha.ai` → `192.168.0.117`
+(see 3.7b in [reverse-proxy-guide.md](reverse-proxy-guide.md)).
+
+Here the proxy never decrypts: it reads only the domain name. **Don't** add the domain to
+the shared certificate or to `PUBLIC_HTTPS_DOMAINS`.
+
+For a **new domain on 192.168.0.117**, you only add it in two places:
+
+```bash
+TS=$(date +%Y%m%d-%H%M%S)
+NEW=new.saarthi.samiksha.ai      # the extra domain
+
+# 443: add a map line pointing to the existing "saarthi" backend
+sudo cp -a /etc/nginx-reverseproxy/stream.d/tls-443.conf /etc/nginx-reverseproxy/stream.d/tls-443.conf.bak-$TS
+sudo sed -i "/^ *\"\" *mcx;/i\    $NEW    saarthi;" /etc/nginx-reverseproxy/stream.d/tls-443.conf
+
+# 80: add the name to the server_name line
+sudo sed -i "s/^\( *server_name .*\);/\1 $NEW;/" /etc/nginx-reverseproxy/port80.d/saarthi.conf
+grep server_name /etc/nginx-reverseproxy/port80.d/saarthi.conf
+```
+Then run the test-and-reload block at the end of this section.
+
+For a **different server**, for example `192.168.0.200`, create a new backend. Each
+pass-through server needs its own free local port: `10445` is Saarthi, so use `10446`,
+then `10447`, and so on. Check that the port is free with `ss -tln | grep 10446`.
+
+```bash
+TS=$(date +%Y%m%d-%H%M%S)
+NAME=myapp                       # short name, also used as the backend name
+DOMAIN=myapp.samiksha.ai
+SERVER=192.168.0.200             # the server that has its own certificate
+PORT=10446                       # next free local port
+
+# 1. 443 router: send the domain to the new backend
+sudo cp -a /etc/nginx-reverseproxy/stream.d/tls-443.conf /etc/nginx-reverseproxy/stream.d/tls-443.conf.bak-$TS
+sudo sed -i "/^ *\"\" *mcx;/i\    $DOMAIN    $NAME;" /etc/nginx-reverseproxy/stream.d/tls-443.conf
+
+# 2. Backend: strip the PROXY header, forward raw TLS to the server
+sudo tee /etc/nginx-reverseproxy/stream.d/$NAME-passthrough.conf > /dev/null <<EOF
+# $DOMAIN -> $SERVER:443 (TLS passthrough; the server has its own certificate)
+upstream $NAME { server 127.0.0.1:$PORT; }
+
+server {
+    listen 127.0.0.1:$PORT proxy_protocol;
+    proxy_pass $SERVER:443;
+    access_log off;
+}
+EOF
+
+# 3. Port 80 (handled by trinetra-nginx): forward plain http to the server
+sudo tee /etc/nginx-reverseproxy/port80.d/$NAME.conf > /dev/null <<EOF
+# Port 80 for $DOMAIN -> $SERVER:80 (loaded by trinetra-nginx)
+server {
+    listen 80;
+    server_name $DOMAIN;
+    client_max_body_size 100m;
+
+    location / {
+        proxy_pass http://$SERVER;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto http;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+    }
+}
+EOF
+cat /etc/nginx-reverseproxy/stream.d/$NAME-passthrough.conf /etc/nginx-reverseproxy/port80.d/$NAME.conf   # check values
+```
+
+**Test and reload both, in either case:**
+
+```bash
+# trinetra-nginx must include port80.d (a Trinetra redeploy removes this line)
+TRN=/opt/trinetra/local-node/system/nginx/nginx.conf
+sudo grep -q port80.d $TRN || { sudo cp -a $TRN $TRN.bak-$TS; sudo sed -i '$i\    include /etc/nginx-reverseproxy/port80.d/*.conf;' $TRN; }
+
+sudo nginx -t -c /etc/nginx-reverseproxy/nginx.conf && sudo systemctl reload nginx-reverseproxy
+sudo nginx -t -c $TRN && sudo systemctl reload trinetra-nginx
+```
+
+**Verify:** the certificate must come from the service, **not** `CN = compass.samiksha.ai`:
+
+```bash
+D=myapp.samiksha.ai
+echo | openssl s_client -connect 192.168.0.105:443 -servername $D 2>/dev/null | openssl x509 -noout -subject -issuer -ext subjectAltName
+curl -s -o /dev/null -w '%{http_code} ssl_verify=%{ssl_verify_result}\n' https://$D/
+curl -sI http://$D/ | head -3
+sudo grep "$D" /var/log/nginx-reverseproxy/stream.log | tail -3      # backend= should be the new name
+```
+
+| Symptom | Meaning |
+|---|---|
+| `curl: (35)` on 443 and `502 Bad Gateway` on 80 | Routing works, but the server refuses connections. Start its web server on 80/443, listening on its LAN IP, and check its firewall allows 192.168.0.105 |
+| The certificate shown is `CN = compass.samiksha.ai` | The map line is missing or misspelled, so the domain went to `web`. Check `tls-443.conf`, test, reload |
+| The service's own certbot fails | Port 80 isn't reaching it: check the `include` line in trinetra's nginx.conf and `curl -sI http://$D/` |
+
+Then run Step 7 (backup and record).
+
+---
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
