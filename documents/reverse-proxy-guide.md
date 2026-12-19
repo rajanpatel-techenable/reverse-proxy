@@ -5,7 +5,7 @@ works, what each config file does, and how to operate it.
 
 To publish a new local service on its own domain, follow [add-new-domain.md](add-new-domain.md).
 
-Last updated: 2026-12-09. Config backup: [../configs/](../configs/)
+Last updated: 2026-12-10. Config backup: [../configs/](../configs/)
 
 ---
 
@@ -32,7 +32,7 @@ All traffic from the internet reaches the internal services through two hops:
       │                                │                          ├─ c2.terraq.samiksha.ai ─► 192.168.0.99:8000
       │                                │                          ├─ ai-rig.samiksha.ai    ─► 192.168.0.164:8765
       │                                │                          └─ anything else ─► stock nginx page
-      │                                ├─ admin/tw.saarthi.samiksha.ai ─► :10445 ─► 192.168.0.117:443 (TLS untouched)
+      │                                ├─ admin/tw/api.saarthi.samiksha.ai ─► :10445 ─► 192.168.0.117:443 (TLS untouched)
       │                                └─ no SNI / bare IP ──► :10444 ─► 192.168.8.10:443 (MCX, TLS untouched)
       │                                                               │
       │  stream tcp :4434, :7755 ────────────────────────────► 192.168.8.10 same port (MCX)
@@ -45,7 +45,7 @@ All traffic from the internet reaches the internal services through two hops:
    TCP 22 (SFTP): FortiGate DNATs straight to 192.168.8.10:22, bypassing this host.
    TCP 80: answered by trinetra-nginx on this host, not by this proxy (see 3.7b and 3.9):
            proxy domains → Let's Encrypt challenge + redirect to https;
-           admin/tw.saarthi.samiksha.ai → 192.168.0.117:80.
+           admin/tw/api.saarthi.samiksha.ai → 192.168.0.117:80.
 ```
 
 ### Backends
@@ -61,7 +61,7 @@ All traffic from the internet reaches the internal services through two hops:
 | TSPL MDM | `https://192.168.0.99` (re-encrypted, no SNI) | `https://mdm.samiksha.ai` |
 | TerraQ C2 | `http://192.168.0.99:8000` | `https://c2.terraq.samiksha.ai` |
 | AI-Rig | `http://192.168.0.164:8765` | `https://ai-rig.samiksha.ai` |
-| Saarthi (admin, tw) | `192.168.0.117:443` (TLS passthrough, own certificates) and `192.168.0.117:80` | `https://admin.saarthi.samiksha.ai`, `https://tw.saarthi.samiksha.ai`, and `http://` on port 80 |
+| Saarthi (admin, tw, api) | `192.168.0.117:443` (TLS passthrough, own certificates) and `192.168.0.117:80` | `https://admin.saarthi.samiksha.ai`, `https://tw.saarthi.samiksha.ai`, `https://api.saarthi.samiksha.ai`, and `http://` on port 80 |
 
 ### Other nginx instances on this host (not part of this proxy)
 
@@ -94,7 +94,7 @@ plain text at the start of the TLS handshake.
 | `https://mdm.samiksha.ai` | `mdm.samiksha.ai` | `web` → `127.0.0.1:10443` |
 | `https://c2.terraq.samiksha.ai` | `c2.terraq.samiksha.ai` | `web` → `127.0.0.1:10443` |
 | `https://ai-rig.samiksha.ai` | `ai-rig.samiksha.ai` | `web` → `127.0.0.1:10443` |
-| `https://admin.saarthi.samiksha.ai`, `https://tw.saarthi.samiksha.ai` | that name | `saarthi` → `127.0.0.1:10445` → `192.168.0.117:443` |
+| `https://admin.saarthi.samiksha.ai`, `https://tw.saarthi.samiksha.ai`, `https://api.saarthi.samiksha.ai` | that name | `saarthi` → `127.0.0.1:10445` → `192.168.0.117:443` |
 | `https://103.174.244.121` (MCX clients) | none, or an IP | `mcx` → `127.0.0.1:10444` → `192.168.8.10:443` |
 | any other hostname | that name | `web` → stock nginx page (catch-all) |
 
@@ -106,7 +106,7 @@ plain text at the start of the TLS handshake.
 3. It forwards plain HTTP to the backend with `X-Real-IP`, `X-Forwarded-For`
    and `X-Forwarded-Proto: https`. WebSocket upgrades are passed through.
 
-**Saarthi path** (`admin.saarthi.samiksha.ai`, `tw.saarthi.samiksha.ai`): the same as the
+**Saarthi path** (`admin.saarthi.samiksha.ai`, `tw.saarthi.samiksha.ai`, `api.saarthi.samiksha.ai`): the same as the
 MCX path below, but on `127.0.0.1:10445` → `192.168.0.117:443`. 192.168.0.117 serves its
 own certificates for both names, and this proxy never decrypts. These names must **not**
 be added to this proxy's certificate or to `PUBLIC_HTTPS_DOMAINS`.
@@ -198,11 +198,11 @@ All files are in `/etc/nginx-reverseproxy/`. A copy of each is in
 │   └── ai-rig.conf            ai-rig.samiksha.ai -> http://192.168.0.164:8765
 ├── stream.d/                  included inside stream{} (raw TCP/UDP, no decryption)
 │   ├── tls-443.conf           443 SNI router + MCX TLS passthrough
-│   ├── saarthi-passthrough.conf  admin/tw.saarthi TLS passthrough -> 192.168.0.117:443
+│   ├── saarthi-passthrough.conf  admin/tw/api.saarthi TLS passthrough -> 192.168.0.117:443
 │   ├── mcx-media-udp.conf     MCX UDP media 61000-61500 -> MCX 50000-50500
 │   └── mcx-tcp.conf           MCX TCP 4434 and 7755 passthrough
 └── port80.d/                  NOT loaded by this proxy: included by trinetra-nginx (port 80)
-    └── saarthi.conf           http://admin/tw.saarthi.samiksha.ai -> 192.168.0.117:80
+    └── saarthi.conf           http://admin/tw/api.saarthi.samiksha.ai -> 192.168.0.117:80
 ```
 
 Only files ending in `.conf` are loaded. Files named `*.bak` or
@@ -261,6 +261,7 @@ map $ssl_preread_server_name $tls_backend {
     ai-rig.samiksha.ai       web;
     admin.saarthi.samiksha.ai    saarthi;   # TLS passthrough, see 3.7b
     tw.saarthi.samiksha.ai       saarthi;
+    api.saarthi.samiksha.ai      saarthi;
     ""                       mcx;     # no SNI (client connected by IP)
     ~^[0-9.]+$               mcx;     # SNI is an IPv4 address
     default                  web;     # unknown hostnames -> catch-all page
@@ -376,7 +377,7 @@ Both are HTTPS-only (no plain-HTTP port) and run on the same backend host, `192.
 
 ### 3.7b Saarthi: TLS passthrough on 443 and plain forwarding on 80
 
-`admin.saarthi.samiksha.ai` and `tw.saarthi.samiksha.ai` go to `192.168.0.117`, which
+`admin`, `tw` and `api.saarthi.samiksha.ai` go to `192.168.0.117`, which
 handles HTTPS itself. Nothing is decrypted here.
 
 **Port 443:** `stream.d/saarthi-passthrough.conf`
@@ -394,7 +395,7 @@ exists because the 443 router adds a PROXY protocol header to every connection, 
 every connection as coming from `192.168.0.105`.
 
 **Port 80:** `port80.d/saarthi.conf`, a `server { listen 80; server_name admin.saarthi...
-tw.saarthi...; }` block that proxies to `http://192.168.0.117`. Port 80 belongs to
+tw.saarthi... api.saarthi...; }` block that proxies to `http://192.168.0.117`. Port 80 belongs to
 trinetra-nginx, so the file is loaded by **trinetra-nginx**, through this line just above
 the last `}` of `/opt/trinetra/local-node/system/nginx/nginx.conf`:
 ```nginx
@@ -726,3 +727,4 @@ from this guide):
 | 2026-12-09 | `ai-rig.samiksha.ai` → `http://192.168.0.164:8765` added (`ai-rig.conf`, SNI map entry, certificate, port-80 ACME list). New guide [add-new-domain.md](add-new-domain.md) |
 | 2026-12-09 | `admin.saarthi.samiksha.ai` and `tw.saarthi.samiksha.ai` → `192.168.0.117`: 443 TLS passthrough via `:10445` (`stream.d/saarthi-passthrough.conf`, 2 SNI map entries), port 80 via `port80.d/saarthi.conf` included by trinetra-nginx. Backups: `tls-443.conf.bak-20261209-191927`, trinetra `nginx.conf.bak-20261209-191927` |
 | 2026-12-09 | Boot race fixed: systemd drop-in `wait-for-ip.conf` (wait for `network-online.target`, retry every 5 s without limit) |
+| 2026-12-10 | `api.saarthi.samiksha.ai` → `192.168.0.117` added the same way (SNI map entry to `saarthi`, name added to `port80.d/saarthi.conf`). Backups: `tls-443.conf.bak-20261210-151823`, `port80.d/saarthi.conf.bak-20261210-151823` |
